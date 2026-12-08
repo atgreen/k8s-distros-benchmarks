@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "k8s_distros_benchmarks",
+  "project_id": "1189d8cf-28b2-4b13-bcc5-f3059ad1b703"
+}
