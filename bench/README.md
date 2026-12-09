@@ -31,7 +31,9 @@ sequentially and is fatal under `--parallel` (`BENCH_ALLOW_BLIND_WINDOW=1`).
 
 **Inclusion rule (the blog's):** only distros that can grow into a real cluster —
 control plane and etcd on the node, workers possible. KinD, minikube and
-sqlite-only k3s are out.
+sqlite-only k3s are out. gr8s is in on the spirit of the rule rather than its
+letter: it grows to workers and a Raft-replicated control plane, but its store
+replaces etcd instead of being one.
 
 | Distro | Runs on | Kubernetes from | Datastore as measured | `--datastore=etcd` |
 |---|---|---|---|---|
@@ -41,6 +43,7 @@ sqlite-only k3s are out.
 | `k0s` | Ubuntu 24.04 | `K0S_VERSION`, `k0s install controller --single` | **SQLite behind Kine** — measured: the API server uses `unix:/run/k0s/kine/kine.sock:2379` despite `storage.type` defaulting to etcd | `/etc/k0s/k0s.yaml` with `storage.type: etcd`, written before first start |
 | `rke2` | Ubuntu 24.04 | `INSTALL_RKE2_VERSION` | etcd, its own process (`/var/lib/rancher/rke2/server/db/etcd`) — what a flagless `rke2 server` gives you | unchanged (`cluster-init` would swap in *embedded* etcd: a different thing under test) |
 | `canonical` | Ubuntu 24.04 | `k8s` snap, `<minor>/stable` | etcd (`k8s-dqlite` was removed in 1.36) | unchanged |
+| `gr8s` | Ubuntu 24.04 | release tarball for `GR8S_VERSION` (sha256 in the lock), its own `install.sh` → `gr8s-server.service` | **its own store**, inside `gr8s serve` (the probe sees that process; there is no endpoint or file to read) | left out: gr8s cannot run on etcd |
 | `kairos` | **Hadron** (Kairos' musl+systemd base; the only amd64 ISO since v4.4.0) + bundled k3s | fixed by the ISO chosen at resolve time | **SQLite behind Kine** | the same `bench-etcd.service` against the bundled k3s; `/etc/k0s/k0s.yaml` where the image bundles k0s |
 
 ## Two tables, because there are two fair questions
@@ -54,6 +57,9 @@ published:
 |---|---|
 | what does installing it the easy way cost? | `make bench-suite` → `make bench-report` |
 | what does each control plane cost? | `make bench-suite-etcd` → `make bench-report-etcd` (fails if any row is not on etcd) |
+
+gr8s has no etcd mode, so `--datastore=etcd` drops it from the suite (name it in
+`--distros=` to force a leg) and the etcd table does not ask for its row.
 
 Only the `k0s` and `kairos` legs change, so after a defaults run the second table is
 `bench/run.sh --distros=k0s,kairos --datastore=etcd` away, not nine more hours.
@@ -113,7 +119,7 @@ Same VMs, same observers, same queries; only the window changes. Each leg settle
 applies a crowd of bare pods, and measures ten minutes with the cluster occupied:
 
 ```bash
-make bench-load-suite              # all seven, ~3.5h
+make bench-load-suite              # all eight, ~4h
 bench/run.sh --distros=k3s --load  # idle window AND a load window
 bench/report.py --load             # the table
 ```
@@ -156,6 +162,29 @@ minutes instead of after nine hours. `--parallel` idles VMs together, but only w
 contention. Rows are `bench/results/<distro>-<runid>.json`; `report.py` renders text,
 `--format markdown|html|json` with `--baseline`.
 
+### Running on a cloud server
+
+A host without `/dev/kvm` cannot run the VMs, but the Ubuntu legs can run on a
+Hetzner Cloud server instead:
+
+```bash
+BENCH_HOST=<ip> BENCH_HCLOUD_SERVER=<name|id> BENCH_HOST_LABEL=hetzner-cx23 \
+  BENCH_SSH_KEY=<key> bench/run.sh --distros=k3s,gr8s
+```
+
+Before every leg, `vm.sh up` runs `hcloud server rebuild --image ubuntu-24.04`
+(`BENCH_HCLOUD_IMAGE`) with the same cloud-init seed the local VMs boot from, so
+every leg still starts from factory state. Prometheus stays on this host and
+scrapes the node through an SSH tunnel on the distro's usual node port. The
+tunnel's traffic crosses the server's NIC, as the QEMU forward crosses the VM's.
+Each row gets a `host=<label>` variant part, so report.py never averages a cloud
+row with a local-VM row. Compare cloud rows only with each other:
+`bench/report.py --variant host=hetzner-cx23 --baseline k3s`. One server runs
+one leg at a time (`--parallel` is refused). Talos and Kairos install from an
+ISO and are not supported. Put a cloud firewall in front of the server that
+admits only your SSH: internet scan traffic would otherwise land in the
+Network and CPU columns.
+
 ## Versions
 
 One file: [`../versions.conf`](../versions.conf) — channels and pins, no URLs, and no
@@ -189,7 +218,7 @@ the way: `microos-start` booted the base image instead of its overlay, and
 
 ## Fairness rules baked in
 
-- one `K8S_MINOR` for all seven; identical `VM_CPUS`/`VM_MEMORY`/`VM_DISK`;
+- one `K8S_MINOR` for all eight; identical `VM_CPUS`/`VM_MEMORY`/`VM_DISK`;
 - the same `node_exporter` manifest and version everywhere, ready before the window
   opens — otherwise `collect.sh` refuses to produce a row;
 - Ubuntu base masks `unattended-upgrades`, `apt-daily*` and `motd-news` and removes
@@ -211,7 +240,7 @@ the way: `microos-start` booted the base image instead of its overlay, and
 - **Immutable disk accounting is a trap** (see `FS_MOUNTS` above). Talos has no `/`
   series at all. Sanity-check a row with `bench/vm.sh ssh <distro> df -h`.
 - **CNIs differ** — Flannel (kubeadm, Talos), kube-router (k0s), Canal (RKE2), k3s's
-  own (k3s, Kairos), the snap's (Canonical). That is part of what "this distribution"
+  own (k3s, Kairos), the snap's (Canonical), gr8s's built-in eBPF dataplane. That is part of what "this distribution"
   means, and it is a real variable in CPU/network deltas.
 - **One idle hour is not reproducible to the decimal.** Use `--runs=3` and read the
   run count in the row. Never run a suite while compiling or building containers.
@@ -220,6 +249,9 @@ the way: `microos-start` booted the base image instead of its overlay, and
 - **Canonical can lag a whole minor**: 1.37 has no stable snap track here, so that
   row measures `1.36-classic/stable` and says so (`CANONICAL_K8S_RISK=candidate`
   changes what "its own defaults" means). `k0s` usually trails one patch.
+- **gr8s brings no kubectl and Ubuntu has none**, so its leg installs the upstream
+  binary for `K8S_VERSION` (~60 MB of Disk used). The kubeadm, k3s and RKE2 rows
+  carry their own kubectl too.
 
 ## Layout
 

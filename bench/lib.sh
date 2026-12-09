@@ -26,7 +26,7 @@ ENV_FILE="$ROOT_DIR/versions.env"
 
 # The distros under test. Order matters: it is each distro's offset into the
 # port blocks below, so any number of VMs can run side by side.
-DISTROS=(kubeadm k3s k0s rke2 canonical talos kairos)
+DISTROS=(kubeadm k3s k0s rke2 canonical talos kairos gr8s)
 SSH_PORT_BASE="${BENCH_SSH_PORT_BASE:-2230}"
 NODE_PORT_BASE="${BENCH_NODE_PORT_BASE:-9110}"
 API_PORT_BASE="${BENCH_API_PORT_BASE:-6450}"
@@ -38,6 +38,14 @@ PROM_URL="${BENCH_PROM_URL:-http://127.0.0.1:9090}"
 # (mapped in observe/docker-compose.yaml); 127.0.0.1 would be its own loopback.
 # Set BENCH_PROM_TARGET_HOST=127.0.0.1 if Prometheus runs on the host.
 PROM_TARGET_HOST="${BENCH_PROM_TARGET_HOST:-host.docker.internal}"
+
+# A remote host instead of a local VM (bench/README.md, "Running on a cloud
+# server"): every leg runs on BENCH_HOST, which bench/vm.sh rebuilds to factory
+# Ubuntu through hcloud before each leg. Unset means local QEMU VMs.
+REMOTE_HOST="${BENCH_HOST:-}"
+HCLOUD_SERVER="${BENCH_HCLOUD_SERVER:-}"   # name or id; the server at REMOTE_HOST
+HCLOUD_IMAGE="${BENCH_HCLOUD_IMAGE:-ubuntu-24.04}"
+remote() { [ -n "$REMOTE_HOST" ]; }
 
 SETTLE_MINUTES="${BENCH_SETTLE:-10}"   # let the install quiesce before the window
 IDLE_MINUTES="${BENCH_IDLE:-60}"       # the measured window, per the blog
@@ -65,6 +73,7 @@ need_cmd() {
 }
 
 require_kvm() {
+  remote && return 0   # the cloud's hypervisor is the cloud's; nothing here to assert
   [ -e /dev/kvm ] || die "/dev/kvm not present — the whole comparison collapses if QEMU silently falls back to TCG emulation, which inflates CPU usage by an order of magnitude"
   [ -r /dev/kvm ] && [ -w /dev/kvm ] || die "/dev/kvm is not readable/writable for $(id -un) — add yourself to the kvm group"
 }
@@ -204,7 +213,7 @@ valid_distro() { distro_index "$1" >/dev/null; }
 # Ubuntu is the common base, as in the blog, except where the distro IS the OS.
 distro_os() {
   case "$1" in
-    kubeadm|k3s|k0s|rke2|canonical) printf 'ubuntu' ;;
+    kubeadm|k3s|k0s|rke2|canonical|gr8s) printf 'ubuntu' ;;
     talos|kairos) printf '%s' "$1" ;;
     *) return 1 ;;
   esac
@@ -270,7 +279,7 @@ vm_pid() {
   printf '%s' "$pid"
 }
 
-vm_running() { vm_pid "$1" >/dev/null 2>&1; }
+vm_running() { remote || vm_pid "$1" >/dev/null 2>&1; }
 
 # record_meta distro json — merge a JSON fragment into <state>/meta.json
 record_meta() {
@@ -289,19 +298,24 @@ meta_get() { # distro key
 # ssh
 # ---------------------------------------------------------------------------
 SSH_OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
-          -o LogLevel=ERROR -o ConnectTimeout=10 -o BatchMode=yes)
+          -o LogLevel=ERROR -o ConnectTimeout=10 -o BatchMode=yes
+          -o IdentitiesOnly=yes)   # only -i: an agent offering its keys first trips MaxAuthTries
 ssh_key()    { printf '%s' "${BENCH_SSH_KEY:-$HOME/.ssh/id_rsa}"; }
 ssh_pubkey() { cat "$(ssh_key).pub"; }
 
+# where a distro's sshd is: its forwarded port on loopback, or the remote host
+ssh_host() { if remote; then printf '%s' "$REMOTE_HOST"; else printf '127.0.0.1'; fi; }
+ssh_port() { if remote; then printf '22'; else distro_port "$1" ssh; fi; }
+
 vm_ssh() { # distro command...
   local d="$1"; shift
-  ssh "${SSH_OPTS[@]}" -i "$(ssh_key)" -p "$(distro_port "$d" ssh)" \
-    "$(distro_ssh_user "$d")@127.0.0.1" "$@"
+  ssh "${SSH_OPTS[@]}" -i "$(ssh_key)" -p "$(ssh_port "$d")" \
+    "$(distro_ssh_user "$d")@$(ssh_host)" "$@"
 }
 
 vm_scp() { # distro src dest
-  scp "${SSH_OPTS[@]}" -i "$(ssh_key)" -P "$(distro_port "$1" ssh)" -q \
-    "$2" "$(distro_ssh_user "$1")@127.0.0.1:$3"
+  scp "${SSH_OPTS[@]}" -i "$(ssh_key)" -P "$(ssh_port "$1")" -q \
+    "$2" "$(distro_ssh_user "$1")@$(ssh_host):$3"
 }
 
 # vm_run distro command... — as root on Ubuntu; Talos/Kairos commands sudo themselves
@@ -317,7 +331,7 @@ wait_for_ssh() { # distro [timeout_seconds]
   local d="$1" timeout="${2:-300}" waited=0
   while [ "$waited" -lt "$timeout" ]; do
     vm_ssh "$d" true >/dev/null 2>&1 \
-      && { log "$d: ssh up on :$(distro_port "$d" ssh) after ${waited}s"; return 0; }
+      && { log "$d: ssh up on $(ssh_host):$(ssh_port "$d") after ${waited}s"; return 0; }
     vm_running "$d" || { warn "$d: QEMU exited while waiting for ssh — bench/vm.sh logs $d"; return 1; }
     sleep 5; waited=$((waited + 5))
   done
@@ -365,6 +379,7 @@ run_kubectl() { # distro "kubectl args as one string" [stdin-file]
 #   k0s       `--single` runs Kine on SQLite even though its config says etcd
 #   kairos    bundled k3s on SQLite; etcd mode adds the harness's standalone etcd
 #   k3s       always the harness's standalone etcd, never --cluster-init
+#   gr8s      its own store inside the one process; there is no etcd to switch to
 datastore_expect() {
   case "$1:$DATASTORE" in
     kubeadm:*)                            printf 'etcd (static pod)' ;;
@@ -372,17 +387,19 @@ datastore_expect() {
     k3s:*|rke2:*|canonical:*|kairos:etcd) printf 'etcd' ;;
     k0s:etcd)                             printf 'etcd (k0s-managed)' ;;
     k0s:*|kairos:*)                       printf 'sqlite (kine)' ;;
+    gr8s:*)                               printf 'gr8s store' ;;
     *)                                    printf 'unknown' ;;
   esac
 }
 
-# datastore_kind label — etcd | sqlite | unknown. Expectations are compared on
+# datastore_kind label — etcd | sqlite | gr8s | unknown. Expectations are compared on
 # this, not on the full label: the parenthetical ("static pod", "embedded") is
 # prose the probe cannot always confirm.
 datastore_kind() {
   case "$1" in
     sqlite*) printf 'sqlite' ;;
     etcd*)   printf 'etcd' ;;
+    gr8s*)   printf 'gr8s' ;;
     *)       printf 'unknown' ;;
   esac
 }
@@ -394,11 +411,13 @@ datastore_kind() {
 #   1. --cluster-init in the server's argv: the distro itself says etcd is inside it.
 #   2. the endpoint the API server talks to (kube-apiserver's --etcd-servers, or
 #      k3s/RKE2's --datastore-endpoint, which have no separate apiserver process).
-#   3. artefacts on disk. Without an endpoint a SQLite file beats a listening
+#   3. a `gr8s serve` process: its store is part of that process, with no
+#      endpoint or file another tool would recognise.
+#   4. artefacts on disk. Without an endpoint a SQLite file beats a listening
 #      2379; with one, the endpoint wins because the file may be a stale left-over.
 # Lines are matched whole and anchored: the ETCD_BIN path can contain "etcd".
 classify_datastore() {
-  local line sqlite=0 pod=0 proc=0 port=0 appl=0 cluster_init=0 apisrv="" srv=""
+  local line sqlite=0 pod=0 proc=0 port=0 appl=0 cluster_init=0 gr8s=0 apisrv="" srv=""
   while IFS= read -r line; do
     case "$line" in
       SQLITE:*)           sqlite=1 ;;
@@ -407,6 +426,7 @@ classify_datastore() {
       ETCD_PORT)          port=1 ;;
       ETCD_APPLIANCE)     appl=1 ;;
       K3S_CLUSTER_INIT)   cluster_init=1 ;;
+      GR8S_SERVE)         gr8s=1 ;;
       APISERVER_DS:*)     apisrv="${line#APISERVER_DS:}" ;;
       SERVER_DATASTORE:*) srv="${line#SERVER_DATASTORE:}" ;;
     esac
@@ -418,7 +438,8 @@ classify_datastore() {
     *kine*|*sqlite*) printf 'sqlite (kine)'; return ;;
     "") [ "$sqlite" = 1 ] && { printf 'sqlite (kine)'; return; } ;;
   esac
-  if   [ "$appl" = 1 ]; then printf 'etcd (appliance service)'
+  if   [ "$gr8s" = 1 ] && [ -z "$endpoint" ] && [ "$proc" = 0 ]; then printf 'gr8s store'
+  elif [ "$appl" = 1 ]; then printf 'etcd (appliance service)'
   elif [ "$pod" = 1 ];  then printf 'etcd (static pod)'
   elif [ "$proc" = 1 ]; then printf 'etcd'
   elif [ -n "$endpoint" ] || [ "$port" = 1 ]; then printf 'etcd (embedded)'
@@ -439,7 +460,7 @@ for f in /var/lib/rancher/k3s/server/db/state.db \
          /var/lib/k0s/db/state.db; do
   [ -e "$f" ] && echo "SQLITE:$f"
 done
-apiserver_seen=0; etcd_seen=0; k3s_seen=0
+apiserver_seen=0; etcd_seen=0; k3s_seen=0; gr8s_seen=0
 for d in /proc/[0-9]*; do
   [ -r "$d/cmdline" ] || continue
   cmd=$(tr '\0' '\n' < "$d/cmdline" 2>/dev/null) || continue
@@ -453,6 +474,11 @@ for d in /proc/[0-9]*; do
     if [ -n "$v" ]; then echo "SERVER_DATASTORE:${v#--datastore-endpoint=}"; k3s_seen=1; fi
     w=$(printf '%s\n' "$cmd" | grep -m1 '^--cluster-init$' || true)
     if [ -n "$w" ]; then echo K3S_CLUSTER_INIT; k3s_seen=1; fi
+  fi
+  if [ "$gr8s_seen" = 0 ]; then
+    case "$(printf '%s\n' "$cmd" | head -2 | paste -sd' ' -)" in
+      */gr8s\ serve|gr8s\ serve) echo GR8S_SERVE; gr8s_seen=1 ;;
+    esac
   fi
   if [ "$etcd_seen" = 0 ]; then
     a=$(printf '%s\n' "$cmd" | head -1)
@@ -536,6 +562,8 @@ VARIANT_DEFAULT=default
 
 variant_parts() { # distro
   local d="$1" part parts=() kv key val seen c
+  # a cloud server is a different machine from the local VMs, whatever it runs
+  remote && parts+=("host=${BENCH_HOST_LABEL:-$REMOTE_HOST}")
   if declare -F variant_suffix >/dev/null 2>&1; then
     while IFS= read -r part; do [ -n "$part" ] && parts+=("$part"); done < <(variant_suffix "$d")
   fi

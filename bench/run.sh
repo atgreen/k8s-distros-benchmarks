@@ -3,19 +3,26 @@
 # run.sh — the whole comparison: images up, distros provisioned, each left idle
 # for the measured window, metrics collected, report printed.
 #
-#   bench/run.sh                            # all seven, 10m settle + 60m idle (~9-10h)
+#   bench/run.sh                            # all eight, 10m settle + 60m idle (~10-11h)
 #   bench/run.sh --distros=kubeadm,talos    # a slice
 #   bench/run.sh --quick                    # 5m settle + 15m idle, to prove the plumbing
 #   bench/run.sh --idle=30 --settle=5       # explicit window lengths, in minutes
 #   bench/run.sh --parallel                 # idle them together (needs host CPU/RAM to spare)
 #   bench/run.sh --runs=3                   # average each distro over 3 idle windows
 #   bench/run.sh --datastore=etcd           # move every distro that can choose onto etcd
-#                                           #   (the blog's criteria; changes k0s and Kairos)
+#                                           #   (the blog's criteria; changes k0s and Kairos;
+#                                           #   gr8s has no etcd, so it is left out)
 #   bench/run.sh --load                     # also measure a load window (bench/load.sh)
 #   bench/run.sh --load-only                # the load window only, no idle window
 #   bench/run.sh --no-teardown              # leave the VMs up for inspection
 #   bench/run.sh --no-fetch                 # do not check/download base images
 #   bench/run.sh --no-observe               # Prometheus is managed somewhere else
+#
+# On a cloud server instead of local VMs (Ubuntu legs only, one at a time; the
+# server is rebuilt before every leg — bench/README.md, "Running on a cloud server"):
+#
+#   BENCH_HOST=203.0.113.7 BENCH_HCLOUD_SERVER=bench-1 BENCH_HOST_LABEL=hetzner-cx23 \
+#     BENCH_SSH_KEY=~/.ssh/bench bench/run.sh --distros=k3s,gr8s
 #
 # Exploratory rows come from the environment, never from the lock; each records
 # a variant label and report.py keeps them apart (publish with --variant default):
@@ -32,14 +39,14 @@ require_versions
 require_kvm
 need_cmd docker jq
 
-SELECTED=("${DISTROS[@]}")
+SELECTED=("${DISTROS[@]}") EXPLICIT=0
 PARALLEL=0 TEARDOWN=1 FETCH=1 OBSERVE=1 RUNS=1 LOAD=0
 LOAD_PODS="${BENCH_LOAD_PODS:-50}"        # pods total; one is the untimed warmup
 LOAD_WINDOW="${BENCH_LOAD_WINDOW:-600}"   # seconds measured, from last-pod-Ready
 
 for a in "$@"; do
   case "$a" in
-    --distros=*) IFS=, read -r -a SELECTED <<< "${a#*=}" ;;
+    --distros=*) IFS=, read -r -a SELECTED <<< "${a#*=}"; EXPLICIT=1 ;;
     --parallel) PARALLEL=1 ;;
     --no-teardown) TEARDOWN=0 ;;
     --no-fetch) FETCH=0 ;;
@@ -57,6 +64,13 @@ for a in "$@"; do
 done
 
 for d in "${SELECTED[@]}"; do valid_distro "$d" || die "unknown distro '$d' (want: ${DISTROS[*]})"; done
+if remote; then
+  [ "$PARALLEL" = 0 ] || die "--parallel needs one VM per distro; BENCH_HOST is a single server"
+  for d in "${SELECTED[@]}"; do
+    [ "$(distro_os "$d")" = ubuntu ] || die "$d: only the Ubuntu legs run on a remote host (BENCH_HOST)"
+  done
+  FETCH=0   # the server brings its own image
+fi
 [ "$LOAD" = 1 ] || [ "$IDLE_MINUTES" -gt 0 ] || die "nothing to measure — idle is 0 and --load was not given"
 
 # Exported because provision.sh and collect.sh source lib.sh in their own
@@ -64,12 +78,25 @@ for d in "${SELECTED[@]}"; do valid_distro "$d" || die "unknown distro '$d' (wan
 validate_datastore
 export BENCH_DATASTORE="$DATASTORE"
 
+# gr8s keeps its cluster state in its own store and cannot use etcd; in an etcd
+# suite its row would only repeat the default one under the wrong heading.
+if [ "$DATASTORE" = etcd ] && [ "$EXPLICIT" = 0 ]; then
+  kept=()
+  for d in "${SELECTED[@]}"; do [ "$d" = gr8s ] || kept+=("$d"); done
+  SELECTED=("${kept[@]}")
+  log "datastore etcd: gr8s left out — it has no etcd option"
+fi
+
 RUN_ID="$(runid)"
 export BENCH_RUN_ID="$RUN_ID"
 mkdir -p "$RESULTS_DIR" "$TARGETS_DIR"
 
 log "run $RUN_ID: ${#SELECTED[@]} distros (${SELECTED[*]}), Kubernetes $(lock_get K8S_MINOR)"
-log "VM shape: ${VM_CPUS} vCPU / ${VM_MEMORY} MB / ${VM_DISK} disk; settle ${SETTLE_MINUTES}m + idle ${IDLE_MINUTES}m"
+if remote; then
+  log "host: $REMOTE_HOST ($HCLOUD_SERVER, rebuilt to $HCLOUD_IMAGE per leg); settle ${SETTLE_MINUTES}m + idle ${IDLE_MINUTES}m"
+else
+  log "VM shape: ${VM_CPUS} vCPU / ${VM_MEMORY} MB / ${VM_DISK} disk; settle ${SETTLE_MINUTES}m + idle ${IDLE_MINUTES}m"
+fi
 if [ "$DATASTORE" = etcd ]; then
   log "datastore: etcd everywhere it can be — this is the blog's comparison; Kairos and k0s switch, the rest already run it (RKE2 ships a standalone etcd, so its etcd mode is a no-op)"
 else
@@ -114,7 +141,7 @@ fi
 
 if [ "$FETCH" = 1 ]; then
   "$BENCH_DIR/fetch-images.sh"
-else
+elif ! remote; then
   for d in "${SELECTED[@]}"; do require_base_image "$(distro_os "$d")" >/dev/null; done
 fi
 

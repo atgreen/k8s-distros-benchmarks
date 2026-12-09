@@ -25,6 +25,10 @@
 #                                     a leg dies ("QEMU exited", never Ready)
 #
 # Env: VM_DRY_RUN=1 prints the QEMU command instead of running it.
+#      BENCH_HOST=<ip> BENCH_HCLOUD_SERVER=<name|id> — the same verbs against a
+#      Hetzner Cloud server: `up` rebuilds it to $BENCH_HCLOUD_IMAGE with the
+#      leg's cloud-init seed and tunnels its exporter to the node port; `down`
+#      closes the tunnel and leaves the server as it is.
 # ==============================================================================
 set -euo pipefail
 . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib.sh"
@@ -107,6 +111,61 @@ make_overlay() { # distro size
 }
 
 # ---------------------------------------------------------------------------
+# a remote host (BENCH_HOST)
+# ---------------------------------------------------------------------------
+# The exporter is reached the way a local VM's is: Prometheus scrapes the
+# distro's node port on this host, and ssh forwards it to the node's :9100. The
+# loop reconnects a dropped tunnel, so a blip costs a scrape, not the window.
+tunnel_pid() {
+  local pid
+  pid="$(cat "$(state_dir "$1")/tunnel.pid" 2>/dev/null)" || return 1
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+  printf '%s' "$pid"
+}
+
+tunnel_up() { # distro
+  local d="$1" state port
+  state="$(state_dir "$d")"; port="$(distro_port "$d" node)"
+  tunnel_pid "$d" >/dev/null && return 0
+  setsid bash -c 'while :; do ssh "$@"; sleep 5; done' tunnel \
+    "${SSH_OPTS[@]}" -i "$(ssh_key)" -N -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+    -L "0.0.0.0:$port:127.0.0.1:9100" "$(distro_ssh_user "$d")@$REMOTE_HOST" \
+    >> "$state/tunnel.log" 2>&1 < /dev/null &
+  echo $! > "$state/tunnel.pid"
+  log "$d: exporter tunnel :$port -> $REMOTE_HOST:9100"
+}
+
+tunnel_down() { # distro — the loop leads its own session, so its ssh goes with it
+  local pid; pid="$(tunnel_pid "$1")" || return 0
+  kill -- "-$pid" 2>/dev/null || true
+  rm -f "$(state_dir "$1")/tunnel.pid"
+}
+
+remote_up() { # distro seed-iso — factory Ubuntu on the server, first boot from the seed
+  local d="$1" seed="$2" state stype
+  need_cmd hcloud
+  [ -n "$HCLOUD_SERVER" ] || die "BENCH_HOST needs BENCH_HCLOUD_SERVER: the leg starts from a rebuilt server, never a used one"
+  [ "$(distro_os "$d")" = ubuntu ] || die "$d: only the Ubuntu legs run on a remote host"
+  [ -s "${seed%/*}/seed/user-data" ] || die "$d: no cloud-init seed next to $seed"
+  state="$(ensure_state_dir "$d")"
+  tunnel_down "$d"
+  log "$d: rebuilding $HCLOUD_SERVER ($REMOTE_HOST) to $HCLOUD_IMAGE"
+  hcloud server rebuild --image "$HCLOUD_IMAGE" \
+    --user-data-from-file "${seed%/*}/seed/user-data" "$HCLOUD_SERVER" > "$state/rebuild.log" 2>&1 \
+    || { sed 's/^/  hcloud: /' "$state/rebuild.log" >&2; die "$d: rebuild of $HCLOUD_SERVER failed"; }
+  stype="$(hcloud server describe "$HCLOUD_SERVER" -o json | jq -r '"\(.server_type.name) \(.server_type.cores) \(.server_type.memory)"')"
+  record_meta "$d" "$(jq -n --arg d "$d" --arg host "$REMOTE_HOST" --arg srv "$HCLOUD_SERVER" \
+    --arg img "$HCLOUD_IMAGE" --arg t "${stype%% *}" --argjson cpus "$(cut -d' ' -f2 <<< "$stype")" \
+    --argjson mem "$(awk '{print $3 * 1024}' <<< "$stype")" --argjson node "$(distro_port "$d" node)" \
+    --arg started "$(date -u +%FT%TZ)" \
+    '{distro:$d, os:"ubuntu", boot:"hcloud-rebuild", host:$host, hcloud_server:$srv,
+      hcloud_image:$img, server_type:$t, cpus:$cpus, memory_mb:$mem, node_port:$node,
+      started_at:$started}')"
+  tunnel_up "$d"
+}
+
+# ---------------------------------------------------------------------------
 # subcommands
 # ---------------------------------------------------------------------------
 cmd_up() {
@@ -122,6 +181,10 @@ cmd_up() {
     shift
   done
   need_distro "$d"
+  if remote; then
+    if [ -n "$seed" ]; then remote_up "$d" "$seed"; else ensure_state_dir "$d" >/dev/null; tunnel_up "$d"; fi
+    return 0
+  fi
   require_kvm
   need_cmd "$QEMU" qemu-img
 
@@ -165,6 +228,10 @@ cmd_down() {
   fi
   d="${1:-}"
   need_distro "$d"
+  if remote; then
+    tunnel_pid "$d" >/dev/null && { tunnel_down "$d"; log "$d: tunnel closed ($REMOTE_HOST keeps running)"; }
+    return 0
+  fi
   pid="$(vm_pid "$d" || true)"
   if [ -z "$pid" ]; then log "$d: not running"; return 0; fi
   # only ever kill the process our own pidfile points at, never a pattern match

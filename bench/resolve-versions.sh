@@ -153,6 +153,7 @@ r_k8s_minor() { printf 'v%s' "$KM"; }
 r_k3s()  { github_tags k3s-io/k3s        "^v${KM}\.[0-9]+\+k3s[0-9]+$"; }
 r_k0s()  { github_tags k0sproject/k0s    "^v${KM}\.[0-9]+\+k0s\.[0-9]+$"; }
 r_rke2() { github_tags rancher/rke2      "^v${KM}\.[0-9]+\+rke2r[0-9]+$"; }
+r_gr8s() { github_tags atgreen/gr8s      "^v${KM}\.[0-9]+-gr8s\.[0-9]+$"; }
 # Canonical names the k8s snap's tracks "<minor>-classic" and does not publish
 # every minor on every risk — 1.37 was on candidate and edge while 1.37/stable did
 # not exist at all, so `snap install --channel=1.37/stable` died halfway through a
@@ -185,6 +186,16 @@ set_val K8S_VERSION        ""                   r_k8s_full
 set_val K3S_VERSION        "${K3S_VERSION:-auto}"    r_k3s
 set_val K0S_VERSION        "${K0S_VERSION:-auto}"    r_k0s
 set_val RKE2_VERSION       "${RKE2_VERSION:-auto}"   r_rke2
+set_val GR8S_VERSION       "${GR8S_VERSION:-auto}"   r_gr8s
+# gr8s ships one binary and its installer in a release tarball; the leg copies
+# it into the VM from the host, so its checksum is pinned here like etcd's.
+RES[GR8S_TARBALL_URL]="https://github.com/atgreen/gr8s/releases/download/${RES[GR8S_VERSION]}/gr8s-${RES[GR8S_VERSION]#v}-linux-amd64.tar.gz"
+SRC[GR8S_TARBALL_URL]="derived from GR8S_VERSION"
+gr8s_sha="$(curl -fsSL --max-time 30 "https://github.com/atgreen/gr8s/releases/download/${RES[GR8S_VERSION]}/SHA256SUMS" 2>/dev/null \
+  | awk -v n="$(basename "${RES[GR8S_TARBALL_URL]}")" '$2 == n {print $1}' | head -1 || true)"
+[ -n "$gr8s_sha" ] || gr8s_sha="$(old_val GR8S_SHA256)"
+[ -n "$gr8s_sha" ] || { echo "cannot get a checksum for ${RES[GR8S_TARBALL_URL]}" >&2; exit 1; }
+RES[GR8S_SHA256]="$gr8s_sha"; SRC[GR8S_SHA256]="gr8s release SHA256SUMS"
 set_val CANONICAL_K8S_CHANNEL "${CANONICAL_K8S_CHANNEL:-auto}" r_canonical_channel
 # "resolved live" is true but not informative here: name the channel and why, so a
 # row measured a minor behind the pin traces back to the store's own list.
@@ -403,6 +414,7 @@ SRC[GRAFANA_IMAGE]="derived from GRAFANA_VERSION"
 KEYS=(
   K8S_MINOR K8S_MINOR_TAG K8S_VERSION KUBELET_IMAGE_TAG KUBE_APT_REPO
   K3S_VERSION K0S_VERSION RKE2_VERSION CANONICAL_K8S_CHANNEL
+  GR8S_VERSION GR8S_TARBALL_URL GR8S_SHA256
   UBUNTU_SERIES UBUNTU_IMAGE_VERSION UBUNTU_IMAGE_URL UBUNTU_IMAGE_SHA256
   TALOS_VERSION TALOS_INSTALLER_IMAGE TALOS_IMAGER_IMAGE TALOS_KUBELET_IMAGE
   TALOS_SSH_EXTENSION_VERSION OPENSSH_VERSION BASH_VERSION

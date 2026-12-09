@@ -222,6 +222,7 @@ jq -n \
          k0s: .K0S_VERSION.value,
          rke2: .RKE2_VERSION.value,
          canonical: .CANONICAL_K8S_CHANNEL.value,
+         gr8s: .GR8S_VERSION.value,
          kairos: .KAIROS_VERSION.value,
          ubuntu: .UBUNTU_IMAGE_VERSION.value,
          node_exporter: .NODE_EXPORTER_VERSION.value

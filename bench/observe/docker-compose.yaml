@@ -30,6 +30,12 @@ services:
     # the container's own loopback and the scrape fails in silence.
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # On an SELinux host (Fedora, RHEL) the bind mounts below keep the checkout's
+    # label and Prometheus gets "permission denied" on its own config. Opting this
+    # container out of labelling is narrower than :z, which would relabel files in
+    # the checkout; on a host without SELinux it does nothing.
+    security_opt:
+      - label=disable
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./targets:/etc/prometheus/targets:ro
@@ -47,6 +53,8 @@ services:
       GF_USERS_DEFAULT_THEME: dark
     ports:
       - "3000:3000"
+    security_opt:
+      - label=disable   # same reason as prometheus
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro

@@ -114,7 +114,21 @@ ETCD_BIN:/var/lib/rancher/rke2/server/db/etcd/config'
 ds_case 'etcd'                'ETCD_PROC
 ETCD_BIN:/var/lib/bench-etcd/bin/etcd
 ETCD_PORT'
-log "selftest: datastore classifier ok (sqlite, stale-sqlite-beats-2379, apiserver endpoint, static pod, etcd, standalone-process etcd, embedded, unknown)"
+# gr8s's store lives inside `gr8s serve`, so the process is the only evidence.
+# It must not swallow real etcd evidence on the same node, and a stray argv that
+# merely mentions gr8s must not count.
+ds_case 'gr8s store'          'GR8S_SERVE'
+ds_case 'etcd'                'GR8S_SERVE
+ETCD_PROC
+ETCD_BIN:/var/lib/bench-etcd/bin/etcd'
+ds_case 'etcd'                'GR8S_SERVE
+APISERVER_DS:https://127.0.0.1:2379
+ETCD_PROC'
+_probe="$(datastore_probe_cmd)"
+printf '%s' "$_probe" | grep -q 'GR8S_SERVE' \
+  || die "selftest: the probe no longer looks for a gr8s serve process — a gr8s row would read 'unknown'"
+unset _probe
+log "selftest: datastore classifier ok (sqlite, stale-sqlite-beats-2379, apiserver endpoint, static pod, etcd, standalone-process etcd, embedded, gr8s store, unknown)"
 
 # ---------------------------------------------------------------------------
 # what the legs expect of their datastore, where the harness owns it
@@ -136,6 +150,10 @@ DATASTORE=etcd
 DATASTORE=default
 [ "$(datastore_kind "$(datastore_expect kairos)")" = sqlite ] \
   || die "selftest: Kairos as shipped stays on its bundled k3s' SQLite behind Kine — the switch is not free of notice"
+for DATASTORE in default etcd; do
+  [ "$(datastore_kind "$(datastore_expect gr8s)")" = gr8s ] \
+    || die "selftest: gr8s must expect its own store in $DATASTORE mode — it has no etcd to switch to"
+done
 DATASTORE="$_DS_WAS"
 log "selftest: k3s and Kairos expect the standalone etcd wherever the harness owns one"
 

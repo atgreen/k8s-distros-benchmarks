@@ -62,7 +62,9 @@ LOAD_BLOCK_KEYS = LATENCY_KEYS + ("pods",)
 # The table being rendered; main() switches it to LOAD_METRICS for --load.
 METRICS = IDLE_METRICS
 
-ORDER = ["kubeadm", "talos", "k3s", "k0s", "kairos", "rke2", "canonical"]
+ORDER = ["kubeadm", "talos", "k3s", "k0s", "kairos", "rke2", "canonical", "gr8s"]
+# Distros that cannot run on etcd at all: an etcd table has no row to ask for.
+NO_ETCD = {"gr8s"}
 
 
 def human_seconds(n: float | None) -> str:
@@ -228,6 +230,7 @@ def aggregate(runs: list[dict]) -> dict:
         "load": (runs[0].get("load") or {}),
         "cpus": (runs[0].get("vm") or {}).get("cpus"),
         "memory_mb": (runs[0].get("vm") or {}).get("memory_mb"),
+        "boot": (runs[0].get("vm") or {}).get("boot"),
         "window_min": (runs[0].get("window") or {}).get("minutes"),
         "run_ids": sorted({str(r.get("run_id")) for r in runs if r.get("run_id")}),
         "runs": len(runs),
@@ -297,7 +300,8 @@ def footer_notes(rows: dict[str, dict], baseline: str, base: dict | None,
 
     shape = next(iter(rows.values()), {})
     if shape.get("cpus") and shape.get("memory_mb"):
-        lines.append(f"every VM: {shape['cpus']} vCPU / {shape['memory_mb']} MB RAM, "
+        machine = "every node (a rebuilt cloud server)" if shape.get("boot") == "hcloud-rebuild" else "every VM"
+        lines.append(f"{machine}: {shape['cpus']} vCPU / {shape['memory_mb']} MB RAM, "
                      f"{shape.get('window_min')}m {'load' if METRICS is LOAD_METRICS else 'idle'} window")
 
     # The datastore line is the one that decides whether this table is the blog's
@@ -318,7 +322,7 @@ def footer_notes(rows: dict[str, dict], baseline: str, base: dict | None,
                      "or the probe saw nothing. Do not quote the datastore column for them.")
     if datastore_filter == "etcd":
         have = {r["distro"] for r in rows.values()}
-        absent = [d for d in ORDER if d not in have] + sorted(d for d in have - set(ORDER))
+        absent = [d for d in ORDER if d not in have and d not in NO_ETCD] + sorted(d for d in have - set(ORDER))
         if absent:
             lines.append("  no etcd-backed row measured yet for: " + ", ".join(absent)
                          + f" — get one with: bench/run.sh --distros={','.join(absent)} --datastore=etcd")
@@ -564,7 +568,7 @@ def render_text(rows: dict[str, dict], baseline: str, datastore_filter: str | No
         plain = cell.replace(MARK_ON, "").replace(MARK_OFF, "")
         shown = (cell.replace(MARK_ON, "\033[1m").replace(MARK_OFF, "\033[0m")
                  if marked else plain)
-        return shown + " " * max(0, w - len(plain))
+        return shown + " " * max(1, w - len(plain))   # a long variant name still gets its gap
 
     lines = ["".join(pad(h, w) for h, w in zip(headers, widths())).rstrip(), "-" * 80]
     lines += ["".join(pad(c, w) for c, w in zip(row, widths())).rstrip() for row in body]

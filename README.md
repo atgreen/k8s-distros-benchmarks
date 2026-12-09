@@ -90,6 +90,7 @@ v1.15.0 is released.
 | `k0s` | official script | Ubuntu 24.04 |
 | `rke2` | official script | Ubuntu 24.04 |
 | `canonical` | `snap install k8s --channel=…` | Ubuntu 24.04 |
+| `gr8s` | release tarball's `install.sh` (`gr8s-server.service`), one binary with its own store, runtime and eBPF dataplane | Ubuntu 24.04 |
 | `kairos` | live ISO → `kairos-agent manual-install`, k3s bundled | Hadron (Kairos' musl+systemd base since v4.4.0) |
 
 ## Caveats
@@ -97,6 +98,8 @@ v1.15.0 is released.
 Details are in [bench/README.md](bench/README.md).
 
 - The datastore column is what the node was found running, not what was asked for.
+- gr8s has no etcd option: its own store replaces etcd, so it is left out of the
+  etcd table. Its rows are not measured yet.
 - k3s and Kairos run etcd as a separate service, never embedded, so every etcd row
   is comparable.
 - Canonical is on Kubernetes 1.36 (no 1.37 snap yet) and gets 4 GB though it
@@ -114,9 +117,9 @@ make bench-observe       # Prometheus :9090 + Grafana :3000 (admin/admin)
 make bench-images        # golden base images, size + sha verified
 make bench-selftest      # no VMs: proves scrape -> query -> collect -> report
 make bench-quick         # short windows, ~3-4h — try this first
-make bench-suite         # as shipped, 60 idle minutes each, ~9-10h
+make bench-suite         # as shipped, 60 idle minutes each, ~10-11h
 make bench-suite-etcd    # every node on etcd
-make bench-load-suite    # under load: 50 pinned pause pods, 10 min each, ~3.5h
+make bench-load-suite    # under load: 50 pinned pause pods, 10 min each, ~4h
 make bench-report        # the table, as percentages vs kubeadm
 make bench-report-etcd   # that table, and fail if any row is not on etcd
 make bench-report-load   # the load table
