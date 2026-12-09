@@ -284,6 +284,13 @@ jq '.load.image_digests = ["sha256:bbb"]' "$ldir/tl.json" > "$ldir/tl.json.new" 
 # --load with a --run-id list still filters by run
 "$BENCH_DIR/report.py" --results "$ldir" --load --run-id fixture --format json | jq -e 'length == 2' >/dev/null \
   || die "selftest: --run-id and --load must compose"
+# A row averaged over two runs shows the mean latencies it is ranked on, not its first
+# run's: kubeadm's 12.5 s / 6.0 s and 7.5 s / 10.0 s are 10.0 s and 8.0 s.
+jq '.load.apply_to_last_ready_seconds = 7.5 | .load.pod_ready_seconds.p95 = 10.0' \
+  "$ldir/kl.json" > "$ldir/kl2.json"
+"$BENCH_DIR/report.py" --results "$ldir" --load --format markdown --distros kubeadm \
+  | grep '^| kubeadm' | grep -q '10\.0 s.*8\.0 s' \
+  || die "selftest: a multi-run load row must show its mean All Ready and p95, not its first run's"
 rm -rf "$ldir"
 # the CNI canary must be able to shame a row: a node that never scheduled an ordinary
 # pod produced the kubeadm rows for weeks, all of them green, because the exporter is

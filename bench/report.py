@@ -515,17 +515,19 @@ def load_cell(r: dict, key: str, base: dict | None, sep: str, win: bool) -> str:
     """The latency and pod-count columns. A timed-out row gets no percentage and
     no highlight: its latency is a floor, not a result."""
     ld = r.get("load") or {}
-    v = load_metric_value(r, key)
     late = " (timed out)" if ld.get("timed_out") else ""
     if key == "pods":
+        v = load_metric_value(r, key)
         ready = ld.get("pods_ready")
         return ("—" if v is None else (f"{v}/{ready}" if ready != v else str(v))) + late
+    # The mean over the row's runs, as column_winners ranks it -- not the first run's block.
+    v = (r.get("metrics") or {}).get(key, {}).get("mean")
     if not isinstance(v, (int, float)):
         return "—" + late
     txt = human_seconds(v)
     if late:
         return txt + late
-    b = load_metric_value(base, key) if base else None
+    b = (base.get("metrics") or {}).get(key, {}).get("mean") if base else None
     if not isinstance(b, (int, float)) or b <= 0:
         b = None
     return (_marked(txt) if win else txt) + pct(v, b).replace(" (", sep + "(")
